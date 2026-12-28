@@ -3,6 +3,7 @@ import path           from 'node:path';
 import {test, expect} from '@playwright/test';
 
 import {
+    MAX_OUTSTANDING_OPEN_PRS_ORG,
     MAX_REFUSALS_PER_REPO_24H,
     MAX_TICKETS_PER_ORG_24H,
     MAX_TICKETS_PER_REPO_24H,
@@ -10,6 +11,7 @@ import {
     evaluateContributorThroughput,
     hasThroughputNotice,
     isRefusalBotComment,
+    parseThroughputNotice,
     renderClaimThroughputRefusal,
     renderMergeThroughputNote,
     renderPrThroughputNotice,
@@ -20,6 +22,7 @@ import {
     claimRecords,
     decideClaim,
     decideUncuratedClaim,
+    holders,
     replyMarker
 } from '../../../../../buildScripts/util/claimResponse.mjs';
 import {
@@ -166,12 +169,28 @@ function createOrgResponderSim({
                     }
                     return {repository: repoObj}
                 }
-                const rec = targetRepo.issues.get(vars.number);
+                const rec         = targetRepo.issues.get(vars.number);
+                const linkedNodes = (rec?.linkedPrs || []).map(node => {
+                    const prRec = targetRepo.prs.get(node.number);
+                    if (!prRec || node.comments) return node;
+                    return {
+                        ...node,
+                        comments: {
+                            nodes   : (prRec.comments || []).map(c => ({
+                                author    : {__typename: c.user.type === 'Bot' ? 'Bot' : 'User', login: c.user.login.replace(/\[bot\]$/, '')},
+                                body      : c.body,
+                                createdAt : c.created_at,
+                                databaseId: c.id
+                            })),
+                            pageInfo: {hasPreviousPage: false}
+                        }
+                    }
+                });
                 return {
                     repository: {
                         issue: {
                             closedByPullRequestsReferences: {
-                                nodes   : rec?.linkedPrs || [],
+                                nodes   : linkedNodes,
                                 pageInfo: {endCursor: null, hasNextPage: false}
                             }
                         }
@@ -189,7 +208,8 @@ function createOrgResponderSim({
                     const targetRepo = ensureRepo(`${args.owner}/${args.repo}`);
                     if (args.creator) {
                         return [...targetRepo.prs.values()]
-                            .filter(rec => rec.pr.user.login.toLowerCase() === args.creator.toLowerCase())
+                            .filter(rec => rec.pr.user.login.toLowerCase() === args.creator.toLowerCase() &&
+                                (args.state !== 'open' || String(rec.pr.state || 'open').toLowerCase() === 'open'))
                             .map(rec => ({...rec.pr, pull_request: {url: 'https://api.github.com/pr'}}))
                     }
                     if (args.assignee) {
@@ -236,7 +256,18 @@ function createOrgResponderSim({
                     listComments   : Symbol('listComments'),
                     listEvents     : Symbol('listEvents'),
                     listForRepo    : Symbol('listForRepo'),
-                    removeAssignees: async () => ({data: {}}),
+                    removeAssignees: async args => {
+                        const rec = issues.get(args.issue_number);
+                        const at  = payload.comment?.created_at || payload.pull_request?.created_at || new Date().toISOString();
+                        if (rec) {
+                            const drop = new Set((args.assignees || []).map(a => a.toLowerCase()));
+                            rec.issue.assignees = (rec.issue.assignees || []).filter(a => !drop.has(a.login.toLowerCase()));
+                            for (const login of args.assignees || []) {
+                                rec.events.push({actor: {login: 'github-actions[bot]', type: 'Bot'}, assignee: {login}, created_at: at, event: 'unassigned'})
+                            }
+                        }
+                        return {data: rec?.issue || {}}
+                    },
                     updateComment  : async args => {
                         for (const rec of issues.values()) {
                             const hit = rec.comments.find(c => c.id === args.comment_id);
@@ -259,12 +290,15 @@ function createOrgResponderSim({
                             if (q.includes('is:merged')) return {data: {incomplete_results: false, items: [], total_count: 0}};
                             if (searchLag) return {data: {incomplete_results: false, items: [], total_count: 0}};
                             if (q.includes('is:pr')) {
-                                const login = (q.match(/author:(\S+)/)?.[1] || '').toLowerCase();
-                                const since = Date.parse(q.match(/created:>=(\S+)/)?.[1] || '1970-01-01T00:00:00Z');
-                                const items = [];
+                                const login    = (q.match(/author:(\S+)/)?.[1] || '').toLowerCase();
+                                const since    = Date.parse(q.match(/created:>=(\S+)/)?.[1] || '1970-01-01T00:00:00Z');
+                                const openOnly = q.includes('is:open');
+                                const items    = [];
                                 for (const [slug, map] of prsByRepo.entries()) {
                                     for (const {pr} of map.values()) {
-                                        if (pr.user.login.toLowerCase() === login && Date.parse(pr.created_at) >= since) {
+                                        if (pr.user.login.toLowerCase() === login &&
+                                            Date.parse(pr.created_at) >= since &&
+                                            (!openOnly || String(pr.state || 'open').toLowerCase() === 'open')) {
                                             items.push({...pr, repository_url: `https://api.github.com/repos/${slug}`})
                                         }
                                     }
@@ -661,7 +695,7 @@ test.describe('external contributor rolling 24h ticket-day throughput guard (#25
             repoUrl     : REPO_URL,
             throughput  : {atCeiling: true, note: renderMergeThroughputNote(ceiling)}
         });
-        expect(atCapMerge.body).toContain('**Rolling 24-hour limit:**');
+        expect(atCapMerge.body).toContain('**Contributor pace limit:**');
         expect(atCapMerge.body).toContain('2026-12-29T04:00:00.000Z');
         expect(atCapMerge.body).not.toContain('**Next, if you want one:**');
         expect(atCapMerge.body).not.toContain('#25354');
@@ -677,20 +711,39 @@ test.describe('external contributor rolling 24h ticket-day throughput guard (#25
         expect(unknownMerge.body).not.toContain('**Next, if you want one:**');
         expect(unknownMerge.body).not.toContain('#25354');
 
-        // 9. Throughput marker round-trips through claimRecords and hasThroughputNotice
+        // 9. Throughput marker round-trips through claimRecords, parseThroughputNotice, and hasThroughputNotice
         const prNotice = renderPrThroughputNotice({
             author          : 'grinder',
             prNumber        : 25450,
             repo            : REPO_FULL,
             repoUrl         : REPO_URL,
-            reviewEligibleAt: '2026-12-29T04:00:00.000Z'
+            reviewEligibleAt: '2026-12-29T04:00:00.000Z',
+            scope           : 'repo'
         });
-        expect(prNotice).toContain(throughputMarker({pr: 25450, repo: REPO_FULL}));
+        expect(prNotice).toContain(throughputMarker({pr: 25450, repo: REPO_FULL, reviewAfter: '2026-12-29T04:00:00.000Z', scope: 'repo'}));
         expect(prNotice).toContain('this pull request stays open');
         expect(prNotice).toContain('2026-12-29T04:00:00.000Z');
+        expect(prNotice).toContain('Until then, someone else can take the ticket.');
         expect(prNotice).not.toContain('Comment on one to claim it');
         const botNote = makeComment('github-actions[bot]', '2026-12-28T10:00:05Z', prNotice, {type: 'Bot'});
-        expect(claimRecords([botNote])).toEqual([{commentId: botNote.id, kind: 'throughput', pr: 25450, repo: REPO_FULL}]);
+        expect(claimRecords([botNote])).toEqual([{
+            commentId  : botNote.id,
+            kind       : 'throughput',
+            pr         : 25450,
+            repo       : REPO_FULL,
+            reviewAfter: '2026-12-29T04:00:00.000Z',
+            scope      : 'repo'
+        }]);
+        expect(parseThroughputNotice([botNote], REPO_FULL, 25450)).toEqual({
+            commentId  : botNote.id,
+            pr         : 25450,
+            repo       : REPO_FULL,
+            reviewAfter: '2026-12-29T04:00:00.000Z',
+            scope      : 'repo'
+        });
+        // Contributor-authored spoof is ignored by parseThroughputNotice and hasThroughputNotice
+        const spoofNote = makeComment('grinder', '2026-12-28T10:00:06Z', prNotice, {type: 'User'});
+        expect(parseThroughputNotice([spoofNote], REPO_FULL, 25450)).toBeNull();
         expect(hasThroughputNotice([botNote], REPO_FULL, 25450)).toBe(true);
         expect(isRefusalBotComment(makeComment('github-actions[bot]', '2026-12-28T10:00:05Z', freeRefusal.body, {type: 'Bot'}), 'grinder')).toBe(true)
     });
@@ -790,13 +843,33 @@ test.describe('external contributor rolling 24h ticket-day throughput guard (#25
         expect(sim.created[0].body).toContain('2026-12-29T01:00:00.000Z');
         expect(sim.created[0].body).not.toContain('Comment on one to claim it');
 
-        // Third pull request targeting another free curated issue -> zero auto-assignment, existing custody untouched
+        // Third pull request targeting another free curated issue -> zero auto-assignment, existing custody untouched,
+        // and another contributor can immediately claim that free issue because the waiting PR does not hold it
         const pr3 = makePr(25503, {author: 'alice', body: 'Resolves #25401', created_at: '2026-12-28T03:00:00Z'});
         neo.prs.set(25503, {comments: [], pr: pr3});
+        neo.issues.get(25401).linkedPrs.push({
+            additions   : 10,
+            author      : {__typename: 'User', databaseId: 7001, login: 'alice'},
+            body        : pr3.body,
+            changedFiles: 1,
+            createdAt   : pr3.created_at,
+            databaseId  : pr3.id,
+            deletions   : 0,
+            isDraft     : false,
+            merged      : false,
+            number      : 25503,
+            repository  : {nameWithOwner: 'neomjs/neo'},
+            state       : 'OPEN'
+        });
         await sim.runEvent('neomjs/neo', 'pull_request_target', {action: 'opened', pull_request: pr3});
         expect(sim.assigned).toHaveLength(1);
         expect(neo.issues.get(25400).issue.assignees.map(a => a.login)).toEqual(['alice']);
         expect(neo.issues.get(25401).issue.assignees).toEqual([]);
+
+        const bobClaim = makeComment('bob', '2026-12-28T03:05:00Z', '/claim', {id: 8199, userId: 7999});
+        neo.issues.get(25401).comments.push(bobClaim);
+        await sim.runEvent('neomjs/neo', 'issue_comment', {action: 'created', comment: bobClaim, issue: {number: 25401, state: 'open'}});
+        expect(neo.issues.get(25401).issue.assignees.map(a => a.login)).toEqual(['bob']);
 
         // 2. Simultaneous same-repo burst with lagging Search index: strongly-consistent current-repo read blocks 2nd claim
         const sameRepoBurst = createOrgResponderSim({searchLag: true});
@@ -970,22 +1043,309 @@ test.describe('external contributor rolling 24h ticket-day throughput guard (#25
         }
 
         expect(posted).toHaveLength(1);
-        expect(posted[0].body).toContain('**Rolling 24-hour limit:**');
+        expect(posted[0].body).toContain('**Contributor pace limit:**');
         expect(posted[0].body).toContain('2026-12-29T04:00:00.000Z');
         expect(posted[0].body).not.toContain('**Next, if you want one:**');
         // Skipped cold-ready label searches because author is already at ceiling
         expect(queries.some(q => q.includes('label:"good first issue"'))).toBe(false)
     });
 
-    test('CONTRIBUTING.md and claim-responder.yml state the rolling limit, negative-ROI community rationale, visibility, and non-atomicity truthfully', () => {
+    test('independent org-wide open-PR stock ceiling blocks older open PRs and open reservations with no time promise while allowing 1-to-1 conversion', () => {
+        const now = '2026-12-28T10:00:00Z';
+        expect(MAX_OUTSTANDING_OPEN_PRS_ORG).toBe(3);
+
+        // 1. Three open PRs from prior day 09:00Z across neo, devindex, and create-app (third a draft) block a 4th in Brain
+        const threeOlderOpen = evaluateContributorThroughput({
+            at       : now,
+            mode     : 'claim',
+            recentPrs: [
+                {createdAt: '2026-12-27T09:00:00Z', number: 25101, repository: 'neomjs/neo',        state: 'open'},
+                {createdAt: '2026-12-27T09:00:00Z', number: 281,   repository: 'neomjs/devindex',   state: 'open'},
+                {createdAt: '2026-12-27T09:00:00Z', isDraft: true, number: 91, repository: 'neomjs/create-app', state: 'open'}
+            ],
+            repository: 'neomjs/neo-agent-brain'
+        });
+        expect(threeOlderOpen).toMatchObject({
+            allowed         : false,
+            atCeiling       : true,
+            claimAllowed    : false,
+            nextEligibleAt  : null,
+            orgAtCap        : false,
+            orgCount        : 0,
+            outstandingCount: 3,
+            reason          : 'stock-cap',
+            repoAtCap       : false,
+            repoCount       : 0,
+            scope           : 'stock',
+            status          : 'ok',
+            stockAtCap      : true,
+            unknown         : false
+        });
+
+        // Stock-only refusal promises no timestamp
+        const stockRefusal = renderClaimThroughputRefusal({
+            claimant         : 'alice',
+            commentId        : 9901,
+            maxOutstandingOrg: threeOlderOpen.maxOutstandingOrg,
+            nextEligibleAt   : threeOlderOpen.nextEligibleAt,
+            repoUrl          : REPO_URL,
+            stockAtCap       : threeOlderOpen.stockAtCap
+        });
+        expect(stockRefusal).toContain('at most 3 open pull requests');
+        expect(stockRefusal).not.toContain('opens after');
+
+        // 2. Two older open PRs + one fresh valid unfulfilled reservation also hits stock ceiling
+        const twoOlderPlusRes = evaluateContributorThroughput({
+            at     : now,
+            mode   : 'claim',
+            openPrs: [
+                {createdAt: '2026-12-27T09:00:00Z', number: 25101, repository: 'neomjs/neo',      state: 'open'},
+                {createdAt: '2026-12-27T09:00:00Z', number: 281,   repository: 'neomjs/devindex', state: 'open'}
+            ],
+            repository             : 'neomjs/neo-agent-brain',
+            unfulfilledReservations: [
+                {effectiveAt: '2026-12-28T08:00:00Z', issueNumber: 92, repository: 'neomjs/create-app'}
+            ]
+        });
+        expect(twoOlderPlusRes).toMatchObject({
+            allowed         : false,
+            nextEligibleAt  : null,
+            outstandingCount: 3,
+            reason          : 'stock-cap',
+            stockAtCap      : true
+        });
+
+        // 3. Delivering a PR linked to that valid reservation converts it 1-to-1 and stays allowed (stock = 3, not 4)
+        const convertRes = evaluateContributorThroughput({
+            at     : now,
+            mode   : 'pr',
+            openPrs: [
+                {createdAt: '2026-12-27T09:00:00Z', number: 25101, repository: 'neomjs/neo',      state: 'open'},
+                {createdAt: '2026-12-27T09:00:00Z', number: 281,   repository: 'neomjs/devindex', state: 'open'}
+            ],
+            repository             : 'neomjs/create-app',
+            triggeringPr           : {createdAt: '2026-12-28T09:30:00Z', linkedIssueNumbers: [92], number: 93, repository: 'neomjs/create-app', state: 'open'},
+            unfulfilledReservations: [
+                {effectiveAt: '2026-12-28T08:00:00Z', issueNumber: 92, repository: 'neomjs/create-app'}
+            ]
+        });
+        expect(convertRes).toMatchObject({allowed: true, overLimit: false, outstandingCount: 3, stockOver: false});
+
+        // 4. Opening an unlinked 4th open PR while 3 older open PRs exist -> stockOver with null reviewEligibleAt & stock notice
+        const fourthOverStock = evaluateContributorThroughput({
+            at     : now,
+            mode   : 'pr',
+            openPrs: [
+                {createdAt: '2026-12-27T09:00:00Z', number: 25101, repository: 'neomjs/neo',      state: 'open'},
+                {createdAt: '2026-12-27T09:00:00Z', number: 281,   repository: 'neomjs/devindex', state: 'open'},
+                {createdAt: '2026-12-27T09:00:00Z', number: 91,    repository: 'neomjs/create-app', state: 'open'}
+            ],
+            repository  : 'neomjs/neo-agent-brain',
+            triggeringPr: {createdAt: '2026-12-28T09:50:00Z', number: 2901, repository: 'neomjs/neo-agent-brain', state: 'open'}
+        });
+        expect(fourthOverStock).toMatchObject({
+            allowed         : false,
+            outstandingCount: 4,
+            overLimit       : true,
+            reason          : 'stock-cap',
+            reviewEligibleAt: null,
+            scope           : 'stock',
+            stockOver       : true
+        });
+        const stockPrNotice = renderPrThroughputNotice({
+            author          : 'alice',
+            prNumber        : 2901,
+            repo            : 'neomjs/neo-agent-brain',
+            repoUrl         : 'https://github.com/neomjs/neo-agent-brain',
+            reviewEligibleAt: fourthOverStock.reviewEligibleAt,
+            scope           : fourthOverStock.scope,
+            stockOver       : fourthOverStock.stockOver
+        });
+        expect(stockPrNotice).toContain('drain below 3');
+        expect(stockPrNotice).toContain('Until then, someone else can take the ticket.');
+        expect(stockPrNotice).not.toContain('after `');
+        const stockParsed = parseThroughputNotice([makeComment('github-actions[bot]', now, stockPrNotice, {type: 'Bot'})], 'neomjs/neo-agent-brain', 2901);
+        expect(stockParsed).toMatchObject({pr: 2901, repo: 'neomjs/neo-agent-brain', reviewAfter: null, scope: 'stock'});
+
+        // 5. Independent flow vs stock: 3 merged PRs today leave stock=0 but still block on 24h flow with exact UTC
+        const mergedTodayFlow = evaluateContributorThroughput({
+            at       : now,
+            mode     : 'claim',
+            recentPrs: [
+                {createdAt: '2026-12-28T01:00:00Z', number: 25101, repository: 'neomjs/neo',        state: 'merged'},
+                {createdAt: '2026-12-28T02:00:00Z', number: 281,   repository: 'neomjs/devindex',   state: 'merged'},
+                {createdAt: '2026-12-28T03:00:00Z', number: 91,    repository: 'neomjs/create-app', state: 'merged'}
+            ],
+            repository: 'neomjs/neo-agent-brain'
+        });
+        expect(mergedTodayFlow).toMatchObject({
+            allowed         : false,
+            nextEligibleAt  : '2026-12-29T01:00:00.000Z',
+            orgAtCap        : true,
+            orgCount        : 3,
+            outstandingCount: 0,
+            reason          : 'org-cap',
+            stockAtCap      : false
+        });
+
+        // 6. excludeOpenPr filters a just-merged PR from stale Search results
+        const excludedJustMerged = evaluateContributorThroughput({
+            at           : now,
+            excludeOpenPr: {number: 91, repository: 'neomjs/create-app'},
+            mode         : 'claim',
+            openPrs      : [
+                {createdAt: '2026-12-27T09:00:00Z', number: 25101, repository: 'neomjs/neo',        state: 'open'},
+                {createdAt: '2026-12-27T09:00:00Z', number: 281,   repository: 'neomjs/devindex',   state: 'open'},
+                {createdAt: '2026-12-27T09:00:00Z', number: 91,    repository: 'neomjs/create-app', state: 'open'}
+            ],
+            repository   : 'neomjs/neo-agent-brain'
+        });
+        expect(excludedJustMerged).toMatchObject({allowed: true, outstandingCount: 2, stockAtCap: false})
+    });
+
+    test('over-limit waiting pull requests do not hold free tickets in holders(), while spoofed markers never bypass holders()', () => {
+        const
+            issue    = makeCuratedIssue(25460),
+            flowNote = renderPrThroughputNotice({
+                author          : 'grinder',
+                prNumber        : 25510,
+                repo            : REPO_FULL,
+                repoUrl         : REPO_URL,
+                reviewEligibleAt: '2026-12-29T08:00:00.000Z',
+                scope           : 'repo'
+            }),
+            stockNote = renderPrThroughputNotice({
+                author   : 'grinder',
+                prNumber : 25511,
+                repo     : REPO_FULL,
+                repoUrl  : REPO_URL,
+                scope    : 'stock',
+                stockOver: true
+            });
+
+        const waitingPr = {
+            author      : 'grinder',
+            body        : 'Resolves #25460',
+            changedFiles: 1,
+            comments    : [makeComment('github-actions[bot]', '2026-12-28T09:00:05Z', flowNote, {type: 'Bot'})],
+            createdAt   : '2026-12-28T09:00:00Z',
+            isDraft     : false,
+            number      : 25510,
+            repository  : REPO_FULL,
+            state       : 'OPEN'
+        };
+
+        // While waiting (before reviewAfter), holders() skips the over-limit PR so bob can claim the free ticket
+        const claimBefore = makeComment('bob', '2026-12-28T10:00:00Z', '/claim', {id: 9501, userId: 777});
+        expect(holders({
+            claimant        : 'bob',
+            comment         : claimBefore,
+            comments        : [claimBefore],
+            issue,
+            openPullRequests: [waitingPr],
+            repository      : REPO_FULL
+        })).toEqual([]);
+
+        // Once reviewAfter has passed, an unclaimed waiting flow-held PR is no longer skipped
+        const claimAfter = makeComment('bob', '2026-12-29T09:00:00Z', '/claim', {id: 9502, userId: 777});
+        expect(holders({
+            claimant        : 'bob',
+            comment         : claimAfter,
+            comments        : [claimAfter],
+            issue,
+            openPullRequests: [waitingPr],
+            repository      : REPO_FULL
+        })).toEqual([{kind: 'pull-request', login: 'grinder', number: 25510}]);
+
+        // Stock-held PR (reviewAfter: null) stays skipped so it never reserves a free ticket
+        const stockPr = {
+            ...waitingPr,
+            comments: [makeComment('github-actions[bot]', '2026-12-28T09:00:05Z', stockNote, {type: 'Bot'})],
+            number  : 25511
+        };
+        expect(holders({
+            claimant        : 'bob',
+            comment         : claimAfter,
+            comments        : [claimAfter],
+            issue,
+            openPullRequests: [stockPr],
+            repository      : REPO_FULL
+        })).toEqual([]);
+
+        // Contributor-spoofed marker on another author's valid PR is ignored and does NOT bypass holders()
+        const spoofedPr = {
+            ...waitingPr,
+            comments: [makeComment('bob', '2026-12-28T09:05:00Z', flowNote, {type: 'User'})]
+        };
+        expect(holders({
+            claimant        : 'bob',
+            comment         : claimBefore,
+            comments        : [claimBefore],
+            issue,
+            openPullRequests: [spoofedPr],
+            repository      : REPO_FULL
+        })).toEqual([{kind: 'pull-request', login: 'grinder', number: 25510}])
+    });
+
+    test('withdrawing an unfulfilled claim returns the rolling 24h slot, while withdrawing after opening a PR does not', async () => {
+        const sim = createOrgResponderSim();
+        const neo = sim.ensureRepo('neomjs/neo');
+        neo.issues.set(25470, {comments: [], events: [], issue: makeCuratedIssue(25470), linkedPrs: []});
+        neo.issues.set(25471, {comments: [], events: [], issue: makeCuratedIssue(25471), linkedPrs: []});
+
+        // 1. Newcomer claims first issue at 10:00Z
+        const c1 = makeComment('newcomer', '2026-12-28T10:00:00Z', '/claim', {id: 9601, userId: 8801});
+        neo.issues.get(25470).comments.push(c1);
+        await sim.runEvent('neomjs/neo', 'issue_comment', {action: 'created', comment: c1, issue: {number: 25470, state: 'open'}});
+        expect(sim.assigned.map(a => a.issue_number)).toEqual([25470]);
+
+        // 2. Realizes ten minutes later it is too hard and runs /unclaim
+        const w1 = makeComment('newcomer', '2026-12-28T10:10:00Z', '/unclaim', {id: 9602, userId: 8801});
+        neo.issues.get(25470).comments.push(w1);
+        await sim.runEvent('neomjs/neo', 'issue_comment', {action: 'created', comment: w1, issue: {number: 25470, state: 'open'}});
+        expect(neo.issues.get(25470).issue.assignees).toEqual([]);
+
+        // 3. Claims a different issue at 10:15Z -> allowed because the withdrawn claim gave the day back
+        const c2 = makeComment('newcomer', '2026-12-28T10:15:00Z', '/claim', {id: 9603, userId: 8801});
+        neo.issues.get(25471).comments.push(c2);
+        await sim.runEvent('neomjs/neo', 'issue_comment', {action: 'created', comment: c2, issue: {number: 25471, state: 'open'}});
+        expect(sim.assigned.map(a => a.issue_number)).toEqual([25470, 25471]);
+
+        // 4. Withdrawing after opening a PR never releases the PR's slot
+        const simWithPr = createOrgResponderSim();
+        const neoPr     = simWithPr.ensureRepo('neomjs/neo');
+        neoPr.issues.set(25480, {comments: [], events: [], issue: makeCuratedIssue(25480), linkedPrs: []});
+        neoPr.issues.set(25481, {comments: [], events: [], issue: makeCuratedIssue(25481), linkedPrs: []});
+
+        const c3 = makeComment('gamer', '2026-12-28T10:00:00Z', '/claim', {id: 9701, userId: 8802});
+        neoPr.issues.get(25480).comments.push(c3);
+        await simWithPr.runEvent('neomjs/neo', 'issue_comment', {action: 'created', comment: c3, issue: {number: 25480, state: 'open'}});
+
+        const openedPr = makePr(25580, {author: 'gamer', body: 'Resolves #25480', created_at: '2026-12-28T10:05:00Z', userId: 8802});
+        neoPr.prs.set(25580, {comments: [], pr: openedPr});
+
+        const w3 = makeComment('gamer', '2026-12-28T10:10:00Z', '/unclaim', {id: 9702, userId: 8802});
+        neoPr.issues.get(25480).comments.push(w3);
+        await simWithPr.runEvent('neomjs/neo', 'issue_comment', {action: 'created', comment: w3, issue: {number: 25480, state: 'open'}});
+
+        const c4 = makeComment('gamer', '2026-12-28T10:15:00Z', '/claim', {id: 9703, userId: 8802});
+        neoPr.issues.get(25481).comments.push(c4);
+        await simWithPr.runEvent('neomjs/neo', 'issue_comment', {action: 'created', comment: c4, issue: {number: 25481, state: 'open'}});
+        expect(simWithPr.assigned.map(a => a.issue_number)).toEqual([25480])
+    });
+
+    test('CONTRIBUTING.md and claim-responder.yml state the combined flow/stock limits, negative-ROI community rationale, visibility, and non-atomicity truthfully', () => {
         const guide    = fs.readFileSync(CONTRIBUTING, 'utf8');
         const workflow = fs.readFileSync(CLAIM_WORKFLOW, 'utf8');
 
-        expect(guide).toContain('at most 1 new');
+        expect(guide).toContain('at most 1 new ticket per repository');
         expect(guide).toContain('at most 3 new tickets across all public `neomjs` repositories');
+        expect(guide).toContain('at most 3 outstanding open pull requests');
         expect(guide).toContain('Ideation Sandbox');
         expect(guide).toContain('negative ROI');
-        expect(guide).toContain('CS students');
+        expect(guide).toContain('computer science students');
+        expect(guide).toContain('/unclaim');
+        expect(guide).toContain('does not reserve the ticket');
         expect(guide).toContain('After two refusals');
         expect(guide).toContain('GITHUB_TOKEN');
         expect(guide).toContain('not atomic');

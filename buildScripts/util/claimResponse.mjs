@@ -844,53 +844,30 @@ function isCapacityRefusal(reply, login) {
     return CAPACITY_REFUSAL_START.some(prefix => body.startsWith(opening + prefix))
 }
 
-/** @summary Validates a decoded `neo-claim:v1` marker object against the overlap or release wire contract. */
+/** @summary Validates a decoded `neo-claim:v1` marker object against the overlap, release, claim, or throughput wire contract. */
 function isValidClaimRecord(record) {
     if (!record || typeof record !== 'object') return false;
+    const hasRepo  = typeof record.repo === 'string' && REPO_PATTERN.test(record.repo),
+          hasLogin = typeof record.login === 'string' && record.login.length > 0;
 
-    if (record.kind === 'overlap') {
-        return isPositiveInt(record.issue) && isPositiveInt(record.pr) &&
-            /^(?:pr:[1-9]\d*|user:[1-9]\d*)$/.test(String(record.heldBy || ''))
-    }
-
-    if (record.kind === 'release') {
-        return typeof record.repo === 'string' && REPO_PATTERN.test(record.repo) &&
-            isPositiveInt(record.issue) && isPositiveInt(record.pr) &&
-            isPositiveInt(record.to) && typeof record.login === 'string' && record.login.length > 0
-    }
-
-    if (record.kind === 'expiry') {
-        return typeof record.repo === 'string' && REPO_PATTERN.test(record.repo) &&
-            isPositiveInt(record.issue) &&
-            typeof record.login === 'string' && record.login.length > 0 &&
-            typeof record.assignedAt === 'string' && Number.isFinite(Date.parse(record.assignedAt))
-    }
-
-    if (record.kind === 'claim') {
-        return typeof record.repo === 'string' && REPO_PATTERN.test(record.repo) &&
-            isPositiveInt(record.issue) && isPositiveInt(record.commentId) &&
-            typeof record.login === 'string' && record.login.length > 0 &&
-            typeof record.effectiveAt === 'string' && Number.isFinite(Date.parse(record.effectiveAt)) &&
-            isPositiveInt(record.windowHours)
-    }
-
-    if (record.kind === 'extension') {
-        return isPositiveInt(record.issue) &&
-            typeof record.login === 'string' && record.login.length > 0 &&
-            typeof record.until === 'string' && Number.isFinite(parseStrictIsoMs(record.until))
-    }
-
-    if (record.kind === 'coordination') {
-        return typeof record.repo === 'string' && REPO_PATTERN.test(record.repo) &&
-            isPositiveInt(record.issue) && isPositiveInt(record.pr) &&
-            typeof record.to === 'string' && record.to.length > 0
-    }
-
+    if (record.kind === 'overlap') return isPositiveInt(record.issue) && isPositiveInt(record.pr) && /^(?:pr:[1-9]\d*|user:[1-9]\d*)$/.test(String(record.heldBy || ''));
+    if (record.kind === 'release') return hasRepo && isPositiveInt(record.issue) && isPositiveInt(record.pr) && isPositiveInt(record.to) && hasLogin;
+    if (record.kind === 'expiry') return hasRepo && isPositiveInt(record.issue) && hasLogin && typeof record.assignedAt === 'string' && Number.isFinite(Date.parse(record.assignedAt));
+    if (record.kind === 'claim') return hasRepo && isPositiveInt(record.issue) && isPositiveInt(record.commentId) && hasLogin && typeof record.effectiveAt === 'string' && Number.isFinite(Date.parse(record.effectiveAt)) && isPositiveInt(record.windowHours);
+    if (record.kind === 'extension') return isPositiveInt(record.issue) && hasLogin && typeof record.until === 'string' && Number.isFinite(parseStrictIsoMs(record.until));
+    if (record.kind === 'coordination') return hasRepo && isPositiveInt(record.issue) && isPositiveInt(record.pr) && typeof record.to === 'string' && record.to.length > 0;
     if (record.kind === 'throughput') {
-        return typeof record.repo === 'string' && REPO_PATTERN.test(record.repo) && isPositiveInt(record.pr)
+        return hasRepo && isPositiveInt(record.pr) &&
+            (record.reviewAfter == null || (typeof record.reviewAfter === 'string' && Number.isFinite(parseStrictIsoMs(record.reviewAfter))))
     }
-
     return false
+}
+
+/** @summary True when `pr` carries an active workflow-bot throughput hold and must not reserve free tickets. */
+function isThroughputHeldPr(pr, repository, atMs) {
+    if (pr?.throughputHeld === true) return true;
+    const rec = claimRecords(pr?.comments || []).findLast(r => r.kind === 'throughput' && lower(r.repo) === lower(repository) && r.pr === pr.number);
+    return Boolean(rec && (rec.reviewAfter == null || atMs < parseStrictIsoMs(rec.reviewAfter)))
 }
 
 /**
@@ -1104,6 +1081,7 @@ export function holders({claimant, comment, comments = [], events = [], issue, o
 
     for (const pullRequest of openPullRequests) {
         if (lower(pullRequest.repository) !== lower(repository) || lower(pullRequest.author) === self) continue;
+        if (isThroughputHeldPr(pullRequest, repository, atMs)) continue;
         const prCreatedMs = Date.parse(pullRequest.createdAt),
               isLegacyPr  = Number.isFinite(prCreatedMs) ? prCreatedMs < policySinceMs : atMs < policySinceMs;
 

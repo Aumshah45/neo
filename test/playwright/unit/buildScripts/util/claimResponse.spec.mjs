@@ -1080,8 +1080,8 @@ test.describe('buildScripts/util/claimResponse', () => {
                         {info: () => {}, warning: () => {}})
                 }
                 expect(burstAssigned.map(call => call.issue_number)).toEqual([19143]);
-                expect(burstPosted[1].body).toContain('1 ticket per repository');
-                expect(burstPosted[2].body).toContain('1 ticket per repository');
+                expect(burstPosted[1].body).toContain('1 new ticket per repository');
+                expect(burstPosted[2].body).toContain('1 new ticket per repository');
             } finally {
                 if (prevWorkspace === undefined) {
                     delete process.env.GITHUB_WORKSPACE
@@ -3115,7 +3115,7 @@ test.describe('buildScripts/util/claimResponse', () => {
                         if (fn === github.rest.issues.listForRepo) {
                             if (args.assignee) return heldIssues;
                             if (args.mentioned) return [];
-                            if (args.state === 'all') return [];
+                            if (args.state === 'all' || args.state === 'open') return [];
                             standingRepoCalls.push(args);
                             return listForRepoStandingImpl(args)
                         }
@@ -3266,7 +3266,7 @@ test.describe('buildScripts/util/claimResponse', () => {
                         });
                         // Under fail-closed throughput admission, unreadable org history never grants a free assignment
                         expect(failCommentUnheld.assigned).toEqual([]);
-                        expect(failCommentUnheld.created[0].body).toContain('could not verify your rolling 24-hour ticket history');
+                        expect(failCommentUnheld.created[0].body).toContain('could not verify your rolling 24-hour and open-PR history');
                         expect(failCommentUnheld.warnings.length).toBeGreaterThanOrEqual(2);
 
                         const failCommentCapped = await runHarness({

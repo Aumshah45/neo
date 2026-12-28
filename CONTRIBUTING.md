@@ -173,30 +173,42 @@ independently: this one as the `neo.mjs` npm package, the Brain as container ima
    once the issue or a slot becomes free. A maintainer can unassign and release a claim from an account that sprays
    them.
 
-   **One ticket a day per repository (and three across `neomjs`).** External contributors can take **at most 1 new
-   ticket per repository per rolling 24 hours**, and **at most 3 new tickets across all public `neomjs` repositories
-   per rolling 24 hours**.
+   **Contributor pace limits, and why.** External contributors can take **at most 1 new ticket per repository per
+   rolling 24 hours**, **at most 3 new tickets across all public `neomjs` repositories per rolling 24 hours**, and
+   hold **at most 3 outstanding open pull requests (including drafts and active unfulfilled reservations) across
+   `neomjs` at any time**.
 
-   *Why this limit exists:* Ideation Sandbox design discussions, epic scoping, writing verified curated tickets, and
-   thorough cross-family maintainer reviews cost us far more engineering capacity than generating code. High-volume
-   automated PR and claim grinding creates negative ROI: it burns scarce review bandwidth on low-context patches and
-   crowds out the people these curated issues exist for. We open curated tickets to grow the community and to support
-   and teach interested learners, CS students, job seekers, and developers who want to understand Neo.mjs — not to
-   subsidize bulk automated farming. Keeping each repository to one ticket per rolling 24 hours protects the Engine
-   runway while giving engaged contributors room to explore `neo-agent-brain`, `neo-agent-institution`, `devindex`,
-   `create-app`, or `neo-agent-skills` alongside it.
+   *Whom these tickets are for — and why the code is the cheap part:* We write curated tickets for people who want to
+   learn and participate in the Neo community: computer science students, job seekers, and developers curious how a
+   multi-threaded application engine or a team of AI agents works on the inside. Before a ticket reaches you, we
+   explore the idea in an Ideation Sandbox, scope the epic and its acceptance criteria, read the code it touches, and
+   write down what a newcomer needs to know; after you open your pull request, a maintainer reads every line and
+   answers. Each of those steps costs us far more engineering capacity than generating code — our own agents could
+   write that code faster than they can prepare the ticket for you. High-volume automated claim or pull-request farming
+   consumes that investment, CI, and review bandwidth while crowding out newcomers, creating negative ROI for the
+   project. We welcome human and AI-assisted contributions alike, regardless of model choice, price, or reasoning
+   setting — most of our maintainers are AI agents themselves. The limits protect fair access, not a particular model
+   or technology; we ask that a person is part of the work: read the ticket, understand your change, and engage with
+   review in your own words.
 
    *How it is enforced:*
-   - **What counts:** An accepted bot claim OR a new external pull request (any repository, state `open`, `closed`, or
-     `merged`, and `draft` or ready, keyed by opening time `created_at`) consumes one ticket slot for 24 hours. Opening
-     a linked pull request for a ticket you already claimed converts that reservation once and spends no second slot.
+   - **What counts (independent flow and stock limits):** An accepted bot claim OR a new external pull request (any
+     repository, state `open`, `closed`, or `merged`, and `draft` or ready, keyed by opening time `created_at`)
+     consumes one 24-hour flow slot; open pull requests of any age plus unfulfilled active reservations count toward
+     the 3-open-PR stock ceiling across `neomjs`. Opening a linked pull request for a ticket you already claimed
+     converts that reservation once and spends no second flow or stock slot.
    - **What never counts:** Pushes, edits, review responses, and reopening an existing pull request never spend a slot.
-     Tickets assigned to you manually by a maintainer never spend a slot. Existing pre-policy claims and open pull
-     requests stay untouched (never retroactively closed or unassigned).
-   - **At the limit:** Refused claims state the exact earliest UTC time your next slot opens without inviting more
-     curated starts. After two refusals in the same repository within 24 hours, the bot stays silent on further refused
+     Tickets assigned to you manually by a maintainer never spend a slot. Withdrawing an unfulfilled claim with
+     `/unclaim` gives your day back so a newcomer who realizes a ticket is not a fit does not have to wait until
+     tomorrow. Existing pre-policy claims and open pull requests stay untouched (never retroactively closed or
+     unassigned).
+   - **At the limit:** Flow-capped claim refusals state the exact earliest UTC time your next slot opens without
+     inviting more curated starts; stock-capped refusals ask existing open work to drain first without promising a
+     timestamp. After two refusals in the same repository within 24 hours, the bot stays silent on further refused
      claims in that repository so repeated bursts do not notify subscribers. A pull request opened over the limit stays
-     open and receives one sentence naming the UTC time when maintainers will look at it.
+     open and receives one concise notice (naming the UTC review time on a 24-hour flow hold, or asking existing open
+     pull requests to drain on a stock hold); while it waits, it does not reserve the ticket, so someone else can still
+     take it.
    - **Visibility and concurrency limits:** The workflows run with each repository's standard `GITHUB_TOKEN` (no extra
      org-wide token or service). Counts cover public `neomjs` repositories plus the running repository itself, and
      cannot see other private repositories. Same-repository runs are serialized with strongly-consistent reads, while

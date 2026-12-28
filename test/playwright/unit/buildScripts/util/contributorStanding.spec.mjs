@@ -901,6 +901,7 @@ test.describe('buildScripts/util/contributorStanding', () => {
             expect(calls.queries).toEqual([
                 'org:neomjs is:public is:pr is:merged author:Outside-Dev merged:<2026-11-14T10:00:00Z',
                 'org:neomjs is:public is:pr author:Outside-Dev created:>=2026-11-13T10:00:00Z',
+                'org:neomjs is:public is:pr is:open author:Outside-Dev',
                 'repo:neomjs/neo-agent-institution is:issue is:open label:"good first issue" no:assignee',
                 'repo:neomjs/neo-agent-institution is:issue is:open label:"help wanted" no:assignee'
             ]);
@@ -963,6 +964,7 @@ test.describe('buildScripts/util/contributorStanding', () => {
             expect(calls.queries).toEqual([
                 'org:neomjs is:public is:pr is:merged author:Outside-Dev merged:<2026-11-14T10:00:00Z',
                 'org:neomjs is:public is:pr author:Outside-Dev created:>=2026-11-13T10:00:00Z',
+                'org:neomjs is:public is:pr is:open author:Outside-Dev',
                 'repo:neomjs/neo is:issue is:open label:"good first issue" no:assignee',
                 'repo:neomjs/neo is:issue is:open label:"help wanted" no:assignee'
             ]);

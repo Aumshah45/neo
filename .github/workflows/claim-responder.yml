@@ -152,12 +152,15 @@ jobs:
             const formatInlineThroughputNote = tp => {
               if (!tp) return '';
               if (tp.unknown) {
-                return 'The bot could not verify your rolling 24-hour ticket history right now, so no additional curated tickets are listed here.'
+                return 'The bot could not verify your rolling 24-hour and open-PR history right now, so no additional curated tickets are listed here.'
+              }
+              if (tp.stockAtCap) {
+                return `You currently hold ${tp.maxOutstandingOrg} or more open pull requests (including active reservations) across \`neomjs\`. Please finish, merge, or \`/unclaim\` existing open work before taking another ticket.`
               }
               if (tp.nextEligibleAt) {
-                return `You have reached our rolling 24-hour limit (${tp.maxPerRepo} ticket per repository, ${tp.maxPerOrg} across \`neomjs\`). Your next eligible slot opens after \`${tp.nextEligibleAt}\`.`
+                return `You have reached our contributor pace limit (${tp.maxPerRepo} new ticket per repository and ${tp.maxPerOrg} across \`neomjs\` per rolling 24 hours, max ${tp.maxOutstandingOrg} open PRs at a time). Your next eligible slot opens after \`${tp.nextEligibleAt}\`.`
               }
-              return `You have reached our rolling 24-hour limit (${tp.maxPerRepo} ticket per repository, ${tp.maxPerOrg} across \`neomjs\`); please finish or \`/unclaim\` an existing reservation first.`
+              return `You have reached our contributor pace limit (${tp.maxPerRepo} new ticket per repository and ${tp.maxPerOrg} across \`neomjs\` per rolling 24 hours, max ${tp.maxOutstandingOrg} open PRs at a time); please finish or \`/unclaim\` an existing reservation first.`
             };
 
             const
@@ -189,10 +192,25 @@ jobs:
               if (Array.isArray(pr.timelineItems?.nodes)) mapped.timelineItems = pr.timelineItems.nodes;
               if (Array.isArray(pr.reviews?.nodes)) mapped.reviews = pr.reviews.nodes;
               if (Array.isArray(pr.commits?.nodes)) mapped.commits = pr.commits.nodes;
+              if (Array.isArray(pr.comments?.nodes)) {
+                mapped.comments = pr.comments.nodes.filter(Boolean).map(c => {
+                  const isBot = c.author?.__typename === 'Bot',
+                        login = typeof c.author?.login === 'string'
+                          ? (isBot && !c.author.login.endsWith('[bot]') ? `${c.author.login}[bot]` : c.author.login)
+                          : '';
+                  return {
+                    body      : c.body,
+                    created_at: c.createdAt,
+                    id        : c.databaseId,
+                    user      : login ? {login, type: isBot ? 'Bot' : (c.author?.__typename || 'User')} : null
+                  }
+                })
+              }
               if (pr.userContentEdits?.pageInfo?.hasPreviousPage === true ||
                 pr.timelineItems?.pageInfo?.hasPreviousPage === true ||
                 pr.reviews?.pageInfo?.hasPreviousPage === true ||
-                pr.commits?.pageInfo?.hasPreviousPage === true) {
+                pr.commits?.pageInfo?.hasPreviousPage === true ||
+                pr.comments?.pageInfo?.hasPreviousPage === true) {
                 mapped.historyIncomplete = true
               }
               return mapped
@@ -246,6 +264,10 @@ jobs:
                             reviews(last: 30) {
                               pageInfo { hasPreviousPage }
                               nodes { databaseId state submittedAt authorAssociation author { login } }
+                            }
+                            comments(last: 30) {
+                              pageInfo { hasPreviousPage }
+                              nodes { databaseId body createdAt author { __typename login } }
                             }
                             commits(last: 30) {
                               pageInfo { hasPreviousPage }
@@ -978,13 +1000,16 @@ jobs:
 
               if (action === 'opened' && prThroughput?.overLimit && !hasThroughputNotice(prCommentsCache || [], repoFull, pullRequest.number)) {
                 const noticeBody = renderPrThroughputNotice({
-                  author          : pullRequest.user.login,
-                  maxPerOrg       : prThroughput.maxPerOrg,
-                  maxPerRepo      : prThroughput.maxPerRepo,
-                  prNumber        : pullRequest.number,
-                  repo            : repoFull,
+                  author           : pullRequest.user.login,
+                  maxOutstandingOrg: prThroughput.maxOutstandingOrg,
+                  maxPerOrg        : prThroughput.maxPerOrg,
+                  maxPerRepo       : prThroughput.maxPerRepo,
+                  prNumber         : pullRequest.number,
+                  repo             : repoFull,
                   repoUrl,
-                  reviewEligibleAt: prThroughput.reviewEligibleAt
+                  reviewEligibleAt : prThroughput.reviewEligibleAt,
+                  scope            : prThroughput.scope,
+                  stockOver        : prThroughput.stockOver
                 });
                 await github.rest.issues.createComment({owner, repo, issue_number: pullRequest.number, body: noticeBody});
                 (prCommentsCache || []).push({
@@ -1382,15 +1407,17 @@ jobs:
               inlineNote : formatInlineThroughputNote(claimThroughput),
               refusalBody: (!claimThroughput.allowed || claimThroughput.unknown)
                 ? renderClaimThroughputRefusal({
-                    claimant      : comment.user.login,
-                    commentId     : comment.id,
-                    maxPerOrg     : claimThroughput.maxPerOrg,
-                    maxPerRepo    : claimThroughput.maxPerRepo,
-                    nextEligibleAt: claimThroughput.nextEligibleAt,
-                    orgAtCap      : claimThroughput.orgAtCap,
-                    repoAtCap     : claimThroughput.repoAtCap,
+                    claimant         : comment.user.login,
+                    commentId        : comment.id,
+                    maxOutstandingOrg: claimThroughput.maxOutstandingOrg,
+                    maxPerOrg        : claimThroughput.maxPerOrg,
+                    maxPerRepo       : claimThroughput.maxPerRepo,
+                    nextEligibleAt   : claimThroughput.nextEligibleAt,
+                    orgAtCap         : claimThroughput.orgAtCap,
+                    repoAtCap        : claimThroughput.repoAtCap,
                     repoUrl,
-                    unknown       : claimThroughput.unknown
+                    stockAtCap       : claimThroughput.stockAtCap,
+                    unknown          : claimThroughput.unknown
                   })
                 : null
             } : null;

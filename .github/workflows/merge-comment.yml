@@ -126,6 +126,7 @@ jobs:
               core.info(`${login} had ${mergedBefore} merged before #${pullRequest.number}.`);
               const mergeThroughput = await resolveContributorThroughput({
                 at                  : pullRequest.merged_at || new Date().toISOString(),
+                excludeOpenPr       : {number: pullRequest.number, repository: `${owner}/${repo}`},
                 github,
                 includeClaimActivity: false,
                 login,
